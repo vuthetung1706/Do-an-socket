@@ -4,61 +4,188 @@ discovery.py - PHÁT HIỆN PEER BẰNG UDP (Owner: Người A)
 Vai trò : broadcast sự hiện diện, lắng nghe, quản lý state.peers, timeout.
 Chỉ được import: state, ui.
 Gói tin : HELLO|<name>|<tcp_port>|<status>
+
+[VẤN ĐÁP - VÌ SAO DÙNG UDP CHO DISCOVERY]:
+- Mô hình P2P không có server trung tâm giữ danh sách người dùng; lúc mới mở app
+  máy chưa biết IP của ai để kết nối TCP 1-1.
+- UDP Broadcast cho phép gửi 1 datagram tới toàn mạng LAN (`255.255.255.255`) mà
+  không cần bắt tay kết nối trước. Mất vài gói UDP cũng không sao vì cứ 3s gửi lại.
 """
+import socket
+import threading
+import time
 import state
 import ui
 
 
 def build_hello():
     """Trả về bytes của gói HELLO từ state.my_name, state.my_tcp_port, state.my_status."""
-    # TODO
-    pass
+    msg = f"HELLO|{state.my_name}|{state.my_tcp_port}|{state.my_status}"
+    return msg.encode("utf-8")
 
 
 def parse_hello(data):
     """Phân tích gói UDP. Trả về (name, tcp_port, status) hoặc None nếu sai định dạng."""
-    # TODO: decode, split("|"), kiểm tra đủ 4 phần, phần đầu == "HELLO", port là số
-    pass
+    try:
+        text = data.decode("utf-8")
+        parts = text.split("|")
+        if len(parts) != 4 or parts[0] != "HELLO":
+            return None
+
+        name = parts[1].strip()
+        port_str = parts[2].strip()
+        status = parts[3].strip()
+
+        if not name or not port_str.isdigit():
+            return None
+
+        port = int(port_str)
+        if port <= 0 or port > 65535 or status not in ("online", "away"):
+            return None
+
+        return (name, port, status)
+    except Exception:
+        return None
 
 
 def udp_broadcaster():
-    """THREAD: gửi HELLO mỗi state.BROADCAST_INTERVAL giây."""
-    # TODO: socket UDP + SO_BROADCAST
-    # TODO: while state.running: sendto tới 255.255.255.255 (và 127.255.255.255 để test 1 máy)
-    # Lưu ý: đọc state.my_status MỖI vòng để /status có hiệu lực ngay
-    pass
+    """THREAD: gửi HELLO mỗi state.BROADCAST_INTERVAL (3s)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # [VẤN ĐÁP]: Phải bật SO_BROADCAST vì mặc định HĐH chặn gửi tới địa chỉ broadcast
+    # để tránh nghẽn mạng (broadcast storm).
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+
+    try:
+        while state.running:
+            # [VẤN ĐÁP]: Tạo lại gói HELLO ở MỖI vòng lặp để khi user gõ `/status away`,
+            # tối đa 3 giây sau các peer khác nhận ngay được trạng thái mới.
+            msg = build_hello()
+
+            # Gửi tới mọi máy thật trong cùng subnet LAN/Wi-Fi
+            try:
+                sock.sendto(msg, ("255.255.255.255", state.UDP_PORT))
+            except OSError:
+                pass
+
+            # Gửi thêm broadcast nội bộ để test nhiều instance trên 1 máy khi offline
+            # (bọc try/except OSError vì một số HĐH/card mạng có thể từ chối 127.255.255.255)
+            try:
+                sock.sendto(msg, ("127.255.255.255", state.UDP_PORT))
+            except OSError:
+                pass
+
+            time.sleep(state.BROADCAST_INTERVAL)
+    finally:
+        sock.close()
 
 
 def udp_listener():
     """THREAD: nhận HELLO và cập nhật state.peers."""
-    # TODO: socket UDP, SO_REUSEADDR (+ SO_REUSEPORT nếu có), bind(("", UDP_PORT))
-    # TODO: settimeout để còn kiểm tra state.running
-    # TODO: bỏ qua gói của chính mình
-    # TODO: trong peers_lock: thêm/cập nhật peer (ip lấy từ địa chỉ gói), last_seen = time.time()
-    # TODO: peer mới -> ui.safe_print("[*] X is online") (nên in SAU khi nhả lock)
-    pass
+    sock_lis = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # [VẤN ĐÁP]: SO_REUSEADDR (+ SO_REUSEPORT trên Linux/Mac) cho phép nhiều tiến trình
+    # trên cùng 1 máy tính bind vào chung cổng UDP 9999 mà không bị lỗi "Address already in use".
+    sock_lis.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        sock_lis.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+
+    sock_lis.bind(("", state.UDP_PORT))
+    # [VẤN ĐÁP]: Phải đặt timeout=1s vì recvfrom() là lệnh chặn (blocking). Nếu không có
+    # timeout, khi user gõ /quit (state.running = False), thread vẫn kẹt mãi ở recvfrom().
+    sock_lis.settimeout(1)
+    warned_duplicate = set()
+
+    try:
+        while state.running:
+            try:
+                data, addr = sock_lis.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            info = parse_hello(data)
+            if info is None:
+                continue
+
+            name, tcp_port, status = info
+            # [VẤN ĐÁP]: Gói HELLO không mang IP mà bên nhận lấy IP nguồn từ addr[0] do HĐH trả về.
+            # Lợi ích: máy gửi không cần tự dò IP (tránh lấy nhầm IP card ảo VMware/VPN) và không giả mạo IP.
+            sender_ip = addr[0]
+
+            # [VẤN ĐÁP]: Gói broadcast dội ngược lại chính máy mình -> phải bỏ qua gói trùng tên mình.
+            # Nếu khác cổng TCP thì chắc chắn là một instance khác đang đặt trùng tên -> cảnh báo nhẹ.
+            if name == state.my_name:
+                if tcp_port != state.my_tcp_port:
+                    dup_key = (sender_ip, tcp_port)
+                    if dup_key not in warned_duplicate:
+                        warned_duplicate.add(dup_key)
+                        ui.safe_print(f"[!] Warning: peer at {sender_ip}:{tcp_port} is also using name '{name}'")
+                continue
+
+            is_new = False
+            with state.peers_lock:
+                if name not in state.peers:
+                    is_new = True
+                state.peers[name] = {
+                    "ip": sender_ip,
+                    "port": tcp_port,
+                    "status": status,
+                    "last_seen": time.time(),
+                }
+
+            # [VẤN ĐÁP]: Luôn in SAU khi đã nhả peers_lock để tránh giữ khóa lâu hoặc deadlock với screen_lock.
+            if is_new:
+                ui.safe_print(f"[*] {name} is online")
+    finally:
+        sock_lis.close()
 
 
 def peer_cleaner():
-    """THREAD: xóa peer quá state.PEER_TIMEOUT giây không nghe."""
-    # TODO: mỗi ~1 giây, trong peers_lock duyệt (trên bản sao list) và xóa peer hết hạn
-    # TODO: in "[*] X went offline" sau khi nhả lock
-    pass
+    """THREAD: xóa peer quá state.PEER_TIMEOUT (10s) không nghe thấy."""
+    while state.running:
+        time.sleep(1)
+        now = time.time()
+        expired_peers = []
+
+        # [VẤN ĐÁP]: Vì sao timeout 10s trong khi broadcast 3s?
+        # Để chịu được việc rớt 2-3 gói UDP liên tiếp hoặc trễ mạng mà không bị chớp tắt online/offline.
+        with state.peers_lock:
+            # Duyệt trên bản sao list(...) để không bị lỗi RuntimeError khi del phần tử trong dict
+            for name, info in list(state.peers.items()):
+                if now - info["last_seen"] > state.PEER_TIMEOUT:
+                    expired_peers.append(name)
+                    del state.peers[name]
+
+        for name in expired_peers:
+            ui.safe_print(f"[*] {name} went offline")
 
 
 def start():
-    """Khởi động 3 thread trên (daemon=True). lanchat.py chỉ cần gọi hàm này."""
-    # TODO
-    pass
+    """Khởi động 3 thread discovery (daemon=True để tự tắt khi chương trình chính thoát)."""
+    threading.Thread(target=udp_broadcaster, daemon=True).start()
+    threading.Thread(target=udp_listener, daemon=True).start()
+    threading.Thread(target=peer_cleaner, daemon=True).start()
 
 
 def get_sorted_peers():
-    """Trả về list [(name, info), ...] theo thứ tự ổn định để /list đánh số 1,2,3."""
-    # TODO: lấy trong peers_lock, sắp xếp theo tên
-    pass
+    """Trả về list [(name, info), ...] sắp theo tên để /list đánh số 1,2,3 ổn định."""
+    with state.peers_lock:
+        items = list(state.peers.items())
+    return sorted(items, key=lambda p: p[0])
 
 
 def resolve_peer(arg):
     """Đổi '2' hoặc 'Minh' thành tên peer. Trả về tên hoặc None nếu không tìm thấy."""
-    # TODO: nếu arg là số -> theo thứ tự get_sorted_peers(); ngược lại -> so tên
-    pass
+    sorted_peers = get_sorted_peers()
+
+    if arg.isdigit():
+        idx = int(arg) - 1
+        if 0 <= idx < len(sorted_peers):
+            return sorted_peers[idx][0]
+        return None
+
+    for name, _ in sorted_peers:
+        if name.lower() == arg.lower():
+            return name
+
+    return None
