@@ -103,6 +103,18 @@ def test_7_header_too_long():
         b.close()
 
 
+def test_8_typing_frame():
+    a, b = socket.socketpair()
+    try:
+        chat.send_typing_frame(a, True)
+        chat.send_typing_frame(a, False)
+        assert chat.read_frame(b) == ("TYPING", True)
+        assert chat.read_frame(b) == ("TYPING", False)
+    finally:
+        a.close()
+        b.close()
+
+
 def main():
     tests = [
         test_1_basic_msg,
@@ -112,11 +124,12 @@ def main():
         test_5_closed_mid_frame,
         test_6_unknown_frame_type,
         test_7_header_too_long,
+        test_8_typing_frame,
     ]
     for fn in tests:
         fn()
         print(f"[PASS] {fn.__name__}")
-    print("All 7 framing tests passed!")
+    print("All 8 framing tests passed!")
 
 
 if __name__ == "__main__":

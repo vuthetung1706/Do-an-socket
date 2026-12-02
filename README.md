@@ -69,6 +69,7 @@ python lanchat.py --name Lan --port 5003
   - `HI|<name>|`: Nhận dạng kết nối chat
   - `HF|<name>|`: Nhận dạng kết nối gửi file riêng
   - `MSG|<length_in_bytes>|<utf-8 text>`: Tin nhắn văn bản
+  - `TYPING|<1|0>|`: Báo trạng thái đang nhập (`1`) hoặc ngừng nhập (`0`)
   - `FILE|<filename>|<size_in_bytes>|<raw bytes>`: Truyền file nhị phân
   - `BYE|`: Thông báo rời cuộc trò chuyện / thoát
 

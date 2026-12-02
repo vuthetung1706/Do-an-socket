@@ -76,8 +76,10 @@ def cmd_chat(arg):
         except OSError:
             ip, port = "?", "?"
 
+    chat.notify_typing("")
     with state.chat_lock:
         state.current_partner = name
+    chat.clear_peer_typing()
 
     ui.safe_print(f"[*] Connected to {name} ({ip}:{port})")
     chat.show_unread(name)
@@ -85,7 +87,7 @@ def cmd_chat(arg):
 
 def cmd_send(arg):
     """/send <file>: gửi file cho current_partner."""
-    path = arg.strip()
+    path = arg.strip().strip('"').strip("'").strip()
     if not path:
         ui.safe_print("[!] Cú pháp: /send <đường dẫn file>")
         return
@@ -111,6 +113,7 @@ def cmd_leave():
         ui.safe_print("[!] Bạn chưa mở cuộc trò chuyện nào.")
         return
 
+    chat.notify_typing("")
     if sock is not None and lock is not None:
         try:
             with lock:
@@ -119,6 +122,7 @@ def cmd_leave():
             pass
 
     chat.close_connection(partner)
+    chat.clear_peer_typing()
     ui.safe_print(f"[*] Left chat with {partner}")
 
 
@@ -227,6 +231,7 @@ def main():
     state.my_tcp_port = args.port
 
     ui.enable_ansi()
+    ui.set_typing_callback(chat.notify_typing)
     # [VẤN ĐÁP]: Khởi động đồng thời cả phần server TCP (lắng nghe kết nối đến)
     # và phần UDP discovery (quảng bá/tìm kiếm peer), rồi mới chạy vòng lặp nhập lệnh.
     server_sock = chat.start_server(state.my_tcp_port)

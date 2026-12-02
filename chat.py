@@ -15,11 +15,19 @@ Frame   : HI|<name>|   HF|<name>|   MSG|<length>|<utf-8>   FILE|<filename>|<size
 """
 import socket
 import threading
+import time
 import state
 import ui
 import filetransfer
 
 MAX_HEADER_FIELD = 64  # Chặn dữ liệu rác không có dấu '|' làm tràn RAM khi đọc header
+TYPING_THROTTLE_SEC = 2.0
+TYPING_EXPIRE_SEC = 4.0
+
+_typing_sent_lock = threading.Lock()
+_last_typing_sent = (None, False, 0.0)
+_typing_timers_lock = threading.Lock()
+_typing_timers = {}
 
 
 # ---------------- FRAMING ----------------
@@ -74,6 +82,12 @@ def send_hi(sock):
     sock.sendall(f"HI|{state.my_name}|".encode("utf-8"))
 
 
+def send_typing_frame(sock, is_typing):
+    """Gửi frame TYPING|1| (đang nhập) hoặc TYPING|0| (ngừng nhập)."""
+    flag = "1" if is_typing else "0"
+    sock.sendall(f"TYPING|{flag}|".encode("utf-8"))
+
+
 def read_frame(sock):
     """Đọc 1 frame từ TCP stream. Giải quyết vấn đề tin nhắn dính nhau hoặc bị cắt mảnh."""
     frame_type = recv_until(sock, b"|").decode("utf-8")
@@ -103,6 +117,12 @@ def read_frame(sock):
         if size < 0:
             raise ValueError("Negative file size")
         return ("FILE", filename, size)
+
+    if frame_type == "TYPING":
+        flag = recv_until(sock, b"|").decode("utf-8")
+        if flag not in ("0", "1"):
+            raise ValueError(f"Invalid TYPING flag: {flag}")
+        return ("TYPING", flag == "1")
 
     if frame_type == "BYE":
         return ("BYE",)
@@ -167,6 +187,83 @@ def identify_peer(sock):
     raise ValueError(f"Expected HI or HF frame, got {frame[0]}")
 
 
+def clear_peer_typing(name=None):
+    """Tắt thông báo đang nhập của peer (hoặc của mọi peer nếu name=None)."""
+    with _typing_timers_lock:
+        if name is None:
+            for timer in _typing_timers.values():
+                timer.cancel()
+            _typing_timers.clear()
+        else:
+            timer = _typing_timers.pop(name, None)
+            if timer is not None:
+                timer.cancel()
+
+    if name is None:
+        ui.set_peer_typing(None, False)
+    else:
+        with state.chat_lock:
+            is_partner = (state.current_partner == name)
+        if is_partner:
+            ui.set_peer_typing(name, False)
+
+
+def _handle_incoming_typing(name, is_typing):
+    """Cập nhật trạng thái 'đang nhập' nếu peer đó là partner hiện tại, tự tắt sau 4s im lặng."""
+    with state.chat_lock:
+        is_partner = (state.current_partner == name)
+
+    if not is_partner:
+        return
+
+    with _typing_timers_lock:
+        old = _typing_timers.pop(name, None)
+        if old is not None:
+            old.cancel()
+        if is_typing:
+            timer = threading.Timer(TYPING_EXPIRE_SEC, clear_peer_typing, args=(name,))
+            timer.daemon = True
+            _typing_timers[name] = timer
+            timer.start()
+
+    ui.set_peer_typing(name, is_typing)
+
+
+def notify_typing(text_buffer):
+    """Gửi tín hiệu đang nhập tới current_partner (có tiết lưu 2s để tránh spam)."""
+    global _last_typing_sent
+    is_typing = bool(text_buffer) and not text_buffer.lstrip().startswith("/")
+
+    with state.chat_lock:
+        partner = state.current_partner
+        sock = state.connections.get(partner) if partner else None
+        lock = state.send_locks.get(partner) if partner else None
+
+    now = time.monotonic()
+    should_send = False
+    with _typing_sent_lock:
+        last_partner, last_state, last_ts = _last_typing_sent
+        if partner is None or sock is None or lock is None:
+            _last_typing_sent = (None, False, 0.0)
+            return
+
+        if is_typing:
+            if last_partner != partner or not last_state or (now - last_ts) >= TYPING_THROTTLE_SEC:
+                _last_typing_sent = (partner, True, now)
+                should_send = True
+        else:
+            if last_partner == partner and last_state:
+                _last_typing_sent = (partner, False, now)
+                should_send = True
+
+    if should_send:
+        try:
+            with lock:
+                send_typing_frame(sock, is_typing)
+        except OSError:
+            pass
+
+
 def _handle_incoming_msg(name, text):
     """Ghi tin đến vào history/unread dưới chat_lock, rồi mới in ra ngoài lock."""
     with state.chat_lock:
@@ -180,6 +277,7 @@ def _handle_incoming_msg(name, text):
     # [VẤN ĐÁP]: Luôn nhả chat_lock trước khi gọi safe_print (vì safe_print lấy screen_lock)
     # để tránh giữ 2 lock lồng nhau gây Deadlock.
     if is_partner:
+        clear_peer_typing(name)
         ui.safe_print(f"[{name}] {text}")
     else:
         ui.safe_print(f"[*] New message from {name} ({unread_count} unread)")
@@ -215,7 +313,10 @@ def tcp_receiver(sock, peer_name=None):
 
             if ftype == "MSG":
                 _handle_incoming_msg(name, frame[1])
+            elif ftype == "TYPING":
+                _handle_incoming_typing(name, frame[1])
             elif ftype == "BYE":
+                clear_peer_typing(name)
                 ui.safe_print(f"[*] {name} left the chat")
                 break
             else:
@@ -228,8 +329,10 @@ def tcp_receiver(sock, peer_name=None):
             with state.chat_lock:
                 still_registered = (state.connections.get(name) is sock)
             if still_registered:
+                clear_peer_typing(name)
                 ui.safe_print(f"[*] {name} disconnected ({e})")
     finally:
+        clear_ui = False
         if kind == "chat" and name is not None:
             with state.chat_lock:
                 # Chỉ dọn dẹp nếu socket này vẫn là socket đang đăng ký cho `name`
@@ -238,6 +341,9 @@ def tcp_receiver(sock, peer_name=None):
                     state.send_locks.pop(name, None)
                     if state.current_partner == name:
                         state.current_partner = None
+                        clear_ui = True
+        if clear_ui:
+            clear_peer_typing(None)
         _safe_close_sock(sock)
 
 
