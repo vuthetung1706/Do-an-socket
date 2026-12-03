@@ -10,13 +10,14 @@ Quy tắc : file khác KHÔNG gọi print() trực tiếp, chỉ gọi safe_prin
   người dùng đang gõ dở bằng input(), chữ sẽ bị chen ngang và input() không biết
   đoạn đang gõ dở là gì để vẽ lại.
 - Giải pháp (Mục 4.3 đề bài): dùng msvcrt.getwch() đọc từng phím, giữ chữ đang gõ
-  trong `state.input_buffer`, khi có tin đến / tiến độ file / trạng thái đang nhập
-  thì dùng mã ANSI `\r\033[K` và `\033[1A` xóa vùng trạng thái tạm ở đáy console,
-  in tin cố định (nếu có), rồi vẽ lại thanh trạng thái + dòng `> ` + `state.input_buffer`.
+  trong `state.input_buffer`, khi có tin đến hoặc trạng thái đang nhập
+  thì dùng mã ANSI `\r\033[K` (và `\033[1A` nếu có dòng đang nhập) xóa vùng tạm ở đáy,
+  in tin cố định, rồi vẽ lại trạng thái đang nhập + dòng `> ` + `state.input_buffer`.
 """
 import os
 import shutil
 import sys
+import threading
 import state
 
 if os.name == "nt":
@@ -25,24 +26,15 @@ if os.name == "nt":
 _prompt_active = False
 _prompt_text = "> "
 _typing_peer = None
-_progress_bars = {}       # label -> (last_pct, formatted_line)
-_drawn_status_count = 0   # Số dòng trạng thái tạm (typing + progress) đang vẽ phía trên prompt
+_drawn_status_count = 0   # Số dòng trạng thái tạm (typing) đang vẽ phía trên prompt
 _typing_callback = None   # Callback báo cho chat.py khi user đang gõ
+_progress_lock = threading.Lock()
+_progress_last = {}
 
 
 def _is_interactive_tty():
     """Chỉ dùng điều khiển con trỏ ANSI nhiều dòng khi chạy trên console thật."""
     return os.name == "nt" and sys.stdin.isatty() and sys.stdout.isatty()
-
-
-def _bar_chars():
-    """Chọn ký tự thanh tiến độ (█/░ nếu console hỗ trợ UTF-8, ngược lại dùng #/-)."""
-    enc = sys.stdout.encoding or "utf-8"
-    try:
-        "█░".encode(enc)
-        return "█", "░"
-    except (UnicodeEncodeError, LookupError):
-        return "#", "-"
 
 
 def _fit_line(text):
@@ -54,22 +46,8 @@ def _fit_line(text):
     return text[:limit - 3] + "..."
 
 
-def _format_progress_bar(label, pct, done_suffix=""):
-    """Tạo chuỗi thanh tiến độ ngang 20 ô: [*] Sending a.png [██████████░░░░░░░░░░] 50%."""
-    fill_ch, empty_ch = _bar_chars()
-    width = 20
-    filled = max(0, min(width, (pct * width) // 100))
-    bar = (fill_ch * filled) + (empty_ch * (width - filled))
-    tail = f" [{bar}] {pct}%{done_suffix}"
-
-    cols = shutil.get_terminal_size((80, 24)).columns
-    max_label = max(10, cols - 1 - 4 - len(tail))  # 4 ký tự cho "[*] "
-    short_label = label if len(label) <= max_label else label[:max_label - 3] + "..."
-    return f"[*] {short_label}{tail}"
-
-
 def _clear_bottom_locked():
-    """Xóa sạch prompt hiện tại và các dòng trạng thái tạm ngay phía trên nó (gọi trong screen_lock)."""
+    """Xóa sạch prompt hiện tại và dòng trạng thái tạm ngay phía trên nó (gọi trong screen_lock)."""
     global _drawn_status_count
     sys.stdout.write("\r\033[K")
     for _ in range(_drawn_status_count):
@@ -78,13 +56,11 @@ def _clear_bottom_locked():
 
 
 def _render_bottom_locked():
-    """Vẽ lại vùng trạng thái tạm (typing, progress bar) và dòng prompt (gọi trong screen_lock)."""
+    """Vẽ lại dòng trạng thái đang nhập (nếu có) và dòng prompt (gọi trong screen_lock)."""
     global _drawn_status_count
     lines = []
     if _typing_peer:
         lines.append(_fit_line(f"[*] {_typing_peer} đang nhập..."))
-    for _, line in _progress_bars.values():
-        lines.append(_fit_line(line))
 
     for line in lines:
         sys.stdout.write(line + "\n")
@@ -125,7 +101,7 @@ def set_peer_typing(name, is_typing):
 
 
 def safe_print(text):
-    """In 1 dòng thông báo/tin nhắn cố định mà không làm vỡ dòng đang gõ hay thanh tiến độ."""
+    """In 1 dòng thông báo/tin nhắn cố định mà không làm vỡ dòng đang gõ."""
     msg = str(text)
     with state.screen_lock:
         if _is_interactive_tty():
@@ -138,39 +114,25 @@ def safe_print(text):
 
 
 def show_progress(label, done, total):
-    """Hiển thị thanh tiến độ ngang cập nhật tại chỗ trên 1 dòng; xong 100% thì chốt thành dòng cố định."""
-    pct = 100 if total <= 0 else min(100, (done * 100) // total)
+    """Hiển thị tiến độ %, cập nhật theo từng mốc 10% để tránh spam màn hình khi chat."""
+    if total <= 0:
+        pct = 100
+    else:
+        pct = min(100, done * 100 // total)
+    milestone = pct // 10
 
-    if not _is_interactive_tty():
-        # Fallback khi chạy qua pipe (test tự động): in theo mốc 20% để không spam log
-        with state.screen_lock:
-            prev_pct, _ = _progress_bars.get(label, (-1, ""))
-            if done >= total:
-                _progress_bars.pop(label, None)
-                sys.stdout.write(_format_progress_bar(label, 100, " Done.") + "\n")
-                sys.stdout.flush()
-            elif pct // 20 != prev_pct // 20 and pct > 0:
-                _progress_bars[label] = (pct, "")
-                sys.stdout.write(_format_progress_bar(label, pct) + "\n")
-                sys.stdout.flush()
-        return
-
-    with state.screen_lock:
+    line_to_print = None
+    with _progress_lock:
+        last = _progress_last.get(label, -1)
         if done >= total:
-            _clear_bottom_locked()
-            _progress_bars.pop(label, None)
-            sys.stdout.write(_format_progress_bar(label, 100, " Done.") + "\n")
-            _render_bottom_locked()
-            return
+            _progress_last.pop(label, None)
+            line_to_print = f"[*] {label} ... 100% Done."
+        elif milestone != last and milestone > 0:
+            _progress_last[label] = milestone
+            line_to_print = f"[*] {label} ... {milestone * 10}%"
 
-        prev_pct, _ = _progress_bars.get(label, (-1, ""))
-        # Cập nhật thanh ngang mỗi khi tăng tối thiểu 2% để mượt mà không quá tải console
-        if pct == prev_pct or (prev_pct >= 0 and pct - prev_pct < 2):
-            return
-
-        _clear_bottom_locked()
-        _progress_bars[label] = (pct, _format_progress_bar(label, pct))
-        _render_bottom_locked()
+    if line_to_print is not None:
+        safe_print(line_to_print)
 
 
 def _notify_typing(text):
@@ -210,7 +172,6 @@ def _read_line_windows(prompt):
                     result = state.input_buffer
                     state.input_buffer = ""
                     _prompt_active = False
-                    # Chỉ in lại dòng đã gõ nếu người dùng gõ lệnh '/', tin nhắn chat sẽ do handle_input in kèm tên
                     if result.strip().startswith("/"):
                         sys.stdout.write(f"{prompt}{result}\n")
                     _render_bottom_locked()
