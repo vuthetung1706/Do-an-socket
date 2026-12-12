@@ -77,6 +77,52 @@ def udp_broadcaster():
             time.sleep(state.BROADCAST_INTERVAL)
     finally:
         sock.close()
+def _is_same_endpoint(ip_a, port_a, ip_b, port_b):
+    """Cùng port và cùng IP (hoặc một bên là loopback 127.0.0.1 khi test trên 1 máy)."""
+    return port_a == port_b and (ip_a == ip_b or "127.0.0.1" in (ip_a, ip_b))
+
+
+def _update_peer_entry(name, sender_ip, tcp_port, status, now, name_sources, warned_dup_names):
+    """Cập nhật peer hợp lệ hoặc loại bỏ cả hai nếu phát hiện trùng tên từ nhiều nguồn."""
+    sources = name_sources.setdefault(name, {})
+    matched_key = next(
+        (key for key in sources if _is_same_endpoint(key[0], key[1], sender_ip, tcp_port)),
+        None,
+    )
+    if matched_key is None:
+        sources[(sender_ip, tcp_port)] = now
+    elif matched_key[0] == "127.0.0.1" and sender_ip != "127.0.0.1":
+        sources.pop(matched_key)
+        sources[(sender_ip, tcp_port)] = now
+    else:
+        sources[matched_key] = now
+
+    sources = {k: t for k, t in sources.items() if now - t <= state.PEER_TIMEOUT}
+    name_sources[name] = sources
+
+    if len(sources) > 1:
+        with state.peers_lock:
+            state.peers.pop(name, None)
+        if name not in warned_dup_names:
+            warned_dup_names.add(name)
+            ui.safe_print(f"[!] Duplicate name '{name}' detected -> ignored both")
+        return
+
+    warned_dup_names.discard(name)
+    is_new = False
+    with state.peers_lock:
+        if name not in state.peers:
+            is_new = True
+        state.peers[name] = {
+            "ip": sender_ip,
+            "port": tcp_port,
+            "status": status,
+            "last_seen": now,
+        }
+
+    # [VẤN ĐÁP]: Luôn in SAU khi đã nhả peers_lock để tránh giữ khóa lâu hoặc deadlock với screen_lock.
+    if is_new:
+        ui.safe_print(f"[*] {name} is online")
 
 
 def udp_listener():
@@ -93,6 +139,8 @@ def udp_listener():
     # timeout, khi user gõ /quit (state.running = False), thread vẫn kẹt mãi ở recvfrom().
     sock_lis.settimeout(1)
     warned_duplicate = set()
+    name_sources = {}      # name -> {(ip, tcp_port): last_seen}
+    warned_dup_names = set()
 
     try:
         while state.running:
@@ -122,20 +170,10 @@ def udp_listener():
                         ui.safe_print(f"[!] Warning: peer at {sender_ip}:{tcp_port} is also using name '{name}'")
                 continue
 
-            is_new = False
-            with state.peers_lock:
-                if name not in state.peers:
-                    is_new = True
-                state.peers[name] = {
-                    "ip": sender_ip,
-                    "port": tcp_port,
-                    "status": status,
-                    "last_seen": time.time(),
-                }
-
-            # [VẤN ĐÁP]: Luôn in SAU khi đã nhả peers_lock để tránh giữ khóa lâu hoặc deadlock với screen_lock.
-            if is_new:
-                ui.safe_print(f"[*] {name} is online")
+            _update_peer_entry(
+                name, sender_ip, tcp_port, status, time.time(),
+                name_sources, warned_dup_names,
+            )
     finally:
         sock_lis.close()
 
