@@ -294,6 +294,11 @@ def tcp_receiver(sock, peer_name=None):
         if peer_name is None:
             kind, name = identify_peer(sock)
 
+        with state.peers_lock:
+            is_duplicate = (name in state.duplicate_names)
+        if is_duplicate:
+            return
+
         # Nhánh kết nối riêng để nhận file: nhận đúng 1 file rồi đóng, KHÔNG đăng ký vào connections
         if kind == "file":
             frame = read_frame(sock)
@@ -309,6 +314,9 @@ def tcp_receiver(sock, peer_name=None):
 
         while state.running:
             frame = read_frame(sock)
+            with state.peers_lock:
+                if name in state.duplicate_names:
+                    break
             ftype = frame[0]
 
             if ftype == "MSG":
@@ -350,6 +358,12 @@ def tcp_receiver(sock, peer_name=None):
 # ---------------- CLIENT ----------------
 def connect_to_peer(name):
     """Mở kết nối TCP tới peer (dùng lại nếu đã có). Trả về socket hoặc None nếu lỗi."""
+    with state.peers_lock:
+        is_duplicate = (name in state.duplicate_names)
+    if is_duplicate:
+        ui.safe_print(f"[!] Peer '{name}' is blocked due to duplicate name")
+        return None
+
     with state.chat_lock:
         existing = state.connections.get(name)
     if existing is not None:
@@ -445,3 +459,26 @@ def close_connection(name):
 
     if sock is not None:
         _safe_close_sock(sock)
+
+
+def handle_duplicate_peer(name):
+    """Ngắt kết nối và đóng phiên chat hiện tại nếu peer bị phát hiện trùng tên."""
+    with state.chat_lock:
+        sock = state.connections.get(name)
+        lock = state.send_locks.get(name)
+        was_partner = (state.current_partner == name)
+
+    if sock is None and not was_partner:
+        return
+
+    if sock is not None and lock is not None:
+        try:
+            with lock:
+                send_bye(sock)
+        except OSError:
+            pass
+
+    close_connection(name)
+    if was_partner:
+        clear_peer_typing(None)
+        ui.safe_print(f"[!] Chat with '{name}' closed due to duplicate name")

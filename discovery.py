@@ -17,6 +17,14 @@ import time
 import state
 import ui
 
+_on_duplicate_peer = None
+
+
+def set_duplicate_callback(callback):
+    """Đăng ký callback gọi khi phát hiện trùng tên peer (vd: để chat.py đóng phiên chat)."""
+    global _on_duplicate_peer
+    _on_duplicate_peer = callback
+
 
 def build_hello():
     """Trả về bytes của gói HELLO từ state.my_name, state.my_tcp_port, state.my_status."""
@@ -118,6 +126,9 @@ def _update_peer_entry(name, sender_ip, tcp_port, status, now, name_sources, war
     if len(sources) > 1:
         with state.peers_lock:
             state.peers.pop(name, None)
+            state.duplicate_names.add(name)
+        if _on_duplicate_peer is not None:
+            _on_duplicate_peer(name)
         if name not in warned_dup_names:
             warned_dup_names.add(name)
             ui.safe_print(f"[!] Duplicate name '{name}' detected -> ignored both")
@@ -126,6 +137,7 @@ def _update_peer_entry(name, sender_ip, tcp_port, status, now, name_sources, war
     warned_dup_names.discard(name)
     is_new = False
     with state.peers_lock:
+        state.duplicate_names.discard(name)
         if name not in state.peers:
             is_new = True
         state.peers[name] = {

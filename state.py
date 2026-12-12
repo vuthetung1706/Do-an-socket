@@ -27,6 +27,7 @@ running = True              # Cờ dừng toàn cục: đặt False khi /quit đ
 
 # ---------------- DỮ LIỆU CHIA SẺ GIỮA CÁC THREAD ----------------
 peers = {}                  # name -> {"ip": str, "port": int, "status": str, "last_seen": float}
+duplicate_names = set()     # Tập tên peer đang bị trùng (bảo vệ bởi peers_lock)
 connections = {}            # name -> socket TCP chat đang mở
 history = {}                # name -> list các cặp (sender, text) lưu lịch sử để xem lại unread
 unread = {}                 # name -> int số tin chưa đọc khi người gửi != current_partner

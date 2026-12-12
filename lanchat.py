@@ -232,6 +232,7 @@ def main():
 
     ui.enable_ansi()
     ui.set_typing_callback(chat.notify_typing)
+    discovery.set_duplicate_callback(chat.handle_duplicate_peer)
     # [VẤN ĐÁP]: Khởi động đồng thời cả phần server TCP (lắng nghe kết nối đến)
     # và phần UDP discovery (quảng bá/tìm kiếm peer), rồi mới chạy vòng lặp nhập lệnh.
     server_sock = chat.start_server(state.my_tcp_port)
@@ -254,3 +255,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
