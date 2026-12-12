@@ -77,16 +77,31 @@ def udp_broadcaster():
             time.sleep(state.BROADCAST_INTERVAL)
     finally:
         sock.close()
-def _is_same_endpoint(ip_a, port_a, ip_b, port_b):
-    """Cùng port và cùng IP (hoặc một bên là loopback 127.0.0.1 khi test trên 1 máy)."""
-    return port_a == port_b and (ip_a == ip_b or "127.0.0.1" in (ip_a, ip_b))
+def _get_local_ips():
+    """Lấy tập IP của máy hiện tại để không nhầm 127.0.0.1 của máy mình với IP máy khác."""
+    ips = {"127.0.0.1"}
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            ips.add(ip)
+    except OSError:
+        pass
+    return ips
 
 
-def _update_peer_entry(name, sender_ip, tcp_port, status, now, name_sources, warned_dup_names):
+def _is_same_endpoint(ip_a, port_a, ip_b, port_b, local_ips):
+    """Cùng port và cùng IP, hoặc cả hai IP đều thuộc chính máy này (LAN + 127.0.0.1)."""
+    if port_a != port_b:
+        return False
+    return ip_a == ip_b or (ip_a in local_ips and ip_b in local_ips)
+
+
+def _update_peer_entry(name, sender_ip, tcp_port, status, now, name_sources, warned_dup_names, local_ips=None):
     """Cập nhật peer hợp lệ hoặc loại bỏ cả hai nếu phát hiện trùng tên từ nhiều nguồn."""
+    if local_ips is None:
+        local_ips = {"127.0.0.1"}
     sources = name_sources.setdefault(name, {})
     matched_key = next(
-        (key for key in sources if _is_same_endpoint(key[0], key[1], sender_ip, tcp_port)),
+        (key for key in sources if _is_same_endpoint(key[0], key[1], sender_ip, tcp_port, local_ips)),
         None,
     )
     if matched_key is None:
@@ -139,6 +154,7 @@ def udp_listener():
     # timeout, khi user gõ /quit (state.running = False), thread vẫn kẹt mãi ở recvfrom().
     sock_lis.settimeout(1)
     warned_duplicate = set()
+    local_ips = _get_local_ips()
     name_sources = {}      # name -> {(ip, tcp_port): last_seen}
     warned_dup_names = set()
 
@@ -163,7 +179,9 @@ def udp_listener():
             # [VẤN ĐÁP]: Gói broadcast dội ngược lại chính máy mình -> phải bỏ qua gói trùng tên mình.
             # Nếu khác cổng TCP thì chắc chắn là một instance khác đang đặt trùng tên -> cảnh báo nhẹ.
             if name == state.my_name:
-                if tcp_port != state.my_tcp_port:
+                if tcp_port == state.my_tcp_port:
+                    local_ips.add(sender_ip)
+                else:
                     dup_key = (sender_ip, tcp_port)
                     if dup_key not in warned_duplicate:
                         warned_duplicate.add(dup_key)
@@ -172,7 +190,7 @@ def udp_listener():
 
             _update_peer_entry(
                 name, sender_ip, tcp_port, status, time.time(),
-                name_sources, warned_dup_names,
+                name_sources, warned_dup_names, local_ips,
             )
     finally:
         sock_lis.close()
